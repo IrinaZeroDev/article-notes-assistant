@@ -64,6 +64,72 @@ python3 -m http.server 8000
 
 Затем откройте http://localhost:8000/ в браузере. Сборка и установка зависимостей не нужны.
 
+## Подключение к Telegram-боту
+
+Ассистент — статическая страница без своего сервера, поэтому его можно открыть прямо внутри Telegram как [Mini App](https://core.telegram.org/bots/webapps). Бот в этом случае только показывает кнопку, а статья по-прежнему обрабатывается на устройстве пользователя.
+
+### Что понадобится
+
+- Бот, созданный через [@BotFather](https://t.me/BotFather) командой `/newbot`, и его токен.
+- HTTPS-адрес страницы `index.html`. Подойдёт [демо](https://article-notes-portfolio-2kw9e2icao.storage.yandexcloud.net/index.html) или ваша копия на любом статическом хостинге: Yandex Object Storage, GitHub Pages и т. п. Копируйте весь репозиторий, включая папку `vendor/` и файлы CSV.
+
+### Способ 1. Кнопка меню без кода
+
+1. Откройте @BotFather и отправьте `/setmenubutton` (или **/mybots → бот → Bot Settings → Menu Button**).
+2. Выберите бота и пришлите HTTPS-адрес страницы.
+3. Укажите текст кнопки, например «Конспект».
+
+Кнопка появится рядом с полем ввода в чате с ботом и откроет ассистента внутри Telegram.
+
+### Способ 2. Главное приложение бота
+
+В @BotFather откройте **/mybots → бот → Bot Settings → Configure Mini App → Enable Mini App** и укажите тот же адрес. В профиле бота появится кнопка **Launch app**, а приложение можно открыть прямой ссылкой `https://t.me/<имя_бота>?startapp`.
+
+### Способ 3. Кнопка из кода бота
+
+Пример на aiogram 3 лежит в [`examples/telegram_bot.py`](examples/telegram_bot.py). На команду `/start` бот присылает кнопку «Открыть ассистента», а при запуске ставит кнопку меню «Конспект»:
+
+```bash
+pip install "aiogram>=3.20,<4"
+export TELEGRAM_BOT_TOKEN=<токен от @BotFather>
+export APP_URL=https://<ваш-домен>/index.html
+python examples/telegram_bot.py
+```
+
+Главное в примере — кнопка с параметром `web_app`:
+
+```python
+InlineKeyboardButton(text="Открыть ассистента", web_app=WebAppInfo(url=APP_URL))
+```
+
+Если бот уже есть, достаточно добавить эту кнопку в его ответы.
+
+### Оформление под Telegram (по желанию)
+
+Страница работает в Telegram и без доработок. Чтобы она разворачивалась на весь экран и подстраивалась под тему пользователя, подключите скрипт Telegram первым в `<head>` файла `index.html` и добавьте вызов в конце страницы:
+
+```html
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+```
+
+```html
+<script>
+  const tg = window.Telegram?.WebApp;
+  if (tg?.initData) {
+    tg.ready();
+    tg.expand();
+  }
+</script>
+```
+
+Цвета темы доступны как CSS-переменные, например `var(--tg-theme-bg-color)` и `var(--tg-theme-text-color)`. Вне Telegram этот код ничего не меняет.
+
+### Что проверить перед запуском
+
+- **Скачивание файлов.** Кнопки «Скачать TXT» и «Скачать Analysis.txt» создают файл прямо в браузере. Встроенный браузер Telegram на разных платформах обрабатывает такие загрузки по-разному, поэтому проверьте их на телефоне и в Telegram Desktop. Если скачивание не срабатывает, откройте ту же ссылку в обычном браузере или используйте «Копировать запрос» и печать в PDF.
+- **Выбор файла.** Убедитесь, что кнопка «Открыть PDF / TXT / MD» открывает файловый диалог на целевых устройствах.
+- **Отладка.** Инструкции по включению инспектора для iOS, Android и Telegram Desktop — в [документации Telegram](https://core.telegram.org/bots/webapps#debug-mode-for-mini-apps).
+
 ## Структура репозитория
 
 ```
@@ -74,6 +140,7 @@ pdf-import.mjs        чтение PDF и распознавание скано�
 knowledge-base.zip    те же справочники одним архивом
 vendor/pdf/           PDF.js
 vendor/ocr/           Tesseract.js, ядро WebAssembly и языковые данные rus, eng
+examples/             пример Telegram-бота на aiogram 3
 docs/images/          обложки и скриншоты для README и портфолио
 LICENSE               лицензия MIT
 ```
