@@ -1,0 +1,7 @@
+{
+  "name": "article-notes-assistant",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/pdf-normalization.test.mjs tests/quotes.test.mjs"
+  }
+}
