@@ -1,34 +1,173 @@
-import { getDocument, GlobalWorkerOptions } from './vendor/pdf/pdf.min.mjs';
+import { getDocument, GlobalWorkerOptions, OPS } from './vendor/pdf/pdf.min.mjs';
 
 const pdfAssets = new URL('./vendor/pdf/', import.meta.url);
 const ocrAssets = new URL('./vendor/ocr/', import.meta.url);
 GlobalWorkerOptions.workerSrc = new URL('pdf.worker.min.mjs', pdfAssets).href;
 
 const maxCanvasPixels = 5_000_000;
+const wordHyphen = /[-‐‑\u00AD]/;
+const closingPunctuation = /^[\s,.;:!?%)\]}»”’…]/;
+const openingPunctuation = /[(\[{«„“‘]$/;
+const ligatures = { 'ﬀ': 'ff', 'ﬁ': 'fi', 'ﬂ': 'fl', 'ﬃ': 'ffi', 'ﬄ': 'ffl', 'ﬅ': 'st', 'ﬆ': 'st' };
 
-function extractText(items) {
+function isRotated(item) {
+  const [a, b, c, d] = item.transform;
+  return Math.abs(b) > Math.abs(a) || Math.abs(c) > Math.abs(d);
+}
+
+function sameTransform(a, b) {
+  return a.transform.every((value, index) => Math.abs(value - b.transform[index]) < 0.01);
+}
+
+function isCollapsedChar(item) {
+  return typeof item.str === 'string'
+    && item.str.length === 1
+    && !/\s/.test(item.str)
+    && typeof item.width === 'number'
+    && item.width < 0.01;
+}
+
+function isCollapsedSequenceStart(items, index) {
+  if (!isCollapsedChar(items[index]) || !isCollapsedChar(items[index + 1])) return false;
+  return sameTransform(items[index], items[index + 1]);
+}
+
+export function hasCollapsedRuns(items) {
+  return items.some((_, index) => isCollapsedSequenceStart(items, index));
+}
+
+function splitJoinedWords(text) {
+  return text.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2');
+}
+
+function restoreSpaces(raw, hints) {
+  const compact = raw.replace(/\s+/g, '');
+  for (const hint of hints) {
+    const value = hint.replace(/\s+/g, ' ').trim();
+    if (value.replace(/\s+/g, '') === compact) return value;
+  }
+  return splitJoinedWords(raw);
+}
+
+function collapseBrokenRuns(items, hints) {
+  const result = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const first = items[index];
+    if (!isCollapsedSequenceStart(items, index)) {
+      result.push(first);
+      continue;
+    }
+    let end = index + 1;
+    while (
+      end + 1 < items.length
+      && isCollapsedChar(items[end + 1])
+      && sameTransform(first, items[end + 1])
+      && items[end + 1].fontName === first.fontName
+    ) {
+      end += 1;
+    }
+    const raw = items.slice(index, end + 1).map(item => item.str).join('');
+    result.push({
+      ...first,
+      str: restoreSpaces(raw, hints),
+      width: 0,
+      hasEOL: items[end].hasEOL,
+    });
+    index = end;
+  }
+  return result;
+}
+
+function textGap(previous, item) {
+  if (typeof previous.width !== 'number' || typeof item.width !== 'number') return null;
+  const [a, b] = previous.transform;
+  const length = Math.hypot(a, b);
+  if (!length) return null;
+  const ux = a / length;
+  const uy = b / length;
+  const endX = previous.transform[4] + ux * previous.width;
+  const endY = previous.transform[5] + uy * previous.width;
+  return (item.transform[4] - endX) * ux + (item.transform[5] - endY) * uy;
+}
+
+function needsSpace(line, item, previous, rotated) {
+  const next = item.str;
+  if (!line || !next) return false;
+  if (/\s$/.test(line) || /^\s/.test(next)) return false;
+  if (closingPunctuation.test(next) || openingPunctuation.test(line.slice(-1))) return false;
+  if (wordHyphen.test(line.slice(-1))) return false;
+  if (wordHyphen.test(next[0]) && /[\p{L}\p{N}]$/u.test(line)) return false;
+  // Vertical/rotated text often arrives one letter per item; keep the word together.
+  if (rotated && (next.length === 1 || previous?.str.length === 1)) return false;
+  const gap = textGap(previous, item);
+  if (gap === null) return true;
+  const size = Math.hypot(previous.transform[0], previous.transform[1]) || 1;
+  return gap > size * 0.15 || gap < -size;
+}
+
+export function normalizeExtractedText(text) {
+  return text
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[ﬀﬁﬂﬃﬄﬅﬆ]/g, char => ligatures[char])
+    .replace(/[\u00A0\u202F\u2007\u2009]/g, ' ')
+    .replace(/(\p{L})[ \t]*[-‐‑\u00AD][ \t]*\n[ \t]*(\p{L})/gu, '$1$2')
+    .replace(/\u00AD/g, '')
+    .replace(/[ \t]+([,.;:!?%)\]}»”’…])/g, '$1')
+    .replace(/([(\[{«„“‘])[ \t]+/g, '$1')
+    .split('\n')
+    .map(line => line.replace(/[ \t]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .normalize('NFC');
+}
+
+export function extractText(items, hints = []) {
   const lines = [];
   let line = '';
   let previous;
+  let previousRotated = false;
 
-  for (const item of items) {
+  const flush = () => {
+    if (line.trim()) lines.push(line.trim());
+    line = '';
+  };
+
+  for (const item of collapseBrokenRuns(items, hints)) {
     if (typeof item.str !== 'string') continue;
-    if (previous && Math.abs(item.transform[5] - previous.transform[5]) > 2 && line.trim()) {
-      lines.push(line.trim());
-      line = '';
+    if (!item.str) {
+      if (item.hasEOL) flush();
+      continue;
     }
-    if (line && item.str && !/\s$/.test(line) && !/^\s|^[,.;:!?%)\]]/.test(item.str)) {
-      line += ' ';
+    const rotated = isRotated(item);
+    const coordinate = rotated ? item.transform[4] : item.transform[5];
+    const previousCoordinate = previous
+      ? (previousRotated ? previous.transform[4] : previous.transform[5])
+      : coordinate;
+
+    if (previous && (rotated !== previousRotated || Math.abs(coordinate - previousCoordinate) > 2)) {
+      flush();
     }
+    if (line && needsSpace(line, item, previous, rotated)) line += ' ';
     line += item.str;
-    if (item.hasEOL && line.trim()) {
-      lines.push(line.trim());
-      line = '';
-    }
+    if (!rotated && item.hasEOL) flush();
     previous = item;
+    previousRotated = rotated;
   }
-  if (line.trim()) lines.push(line.trim());
-  return lines.join('\n');
+  flush();
+  return normalizeExtractedText(lines.join('\n'));
+}
+
+async function showTextHints(page) {
+  const operations = await page.getOperatorList();
+  const hints = [];
+  for (let index = 0; index < operations.fnArray.length; index += 1) {
+    if (operations.fnArray[index] !== OPS.showText) continue;
+    const glyphs = operations.argsArray[index]?.[0];
+    if (!Array.isArray(glyphs)) continue;
+    hints.push(glyphs.map(glyph => glyph?.unicode ?? '').join(''));
+  }
+  return hints;
 }
 
 function hasUsefulText(text) {
@@ -98,7 +237,18 @@ export async function readPdf(file, { forceOcr = false, onProgress = () => {} } 
       let text = '';
       try {
         page = await pdf.getPage(number);
-        if (!forceOcr) text = extractText((await page.getTextContent()).items);
+        if (!forceOcr) {
+          const items = (await page.getTextContent()).items;
+          let hints = [];
+          if (hasCollapsedRuns(items)) {
+            try {
+              hints = await showTextHints(page);
+            } catch {
+              // Fall back to the conservative case-based word split.
+            }
+          }
+          text = extractText(items, hints);
+        }
       } catch {
         // Rendering can still succeed when a page's text layer is damaged.
       }
@@ -117,7 +267,7 @@ export async function readPdf(file, { forceOcr = false, onProgress = () => {} } 
           }
           const recognized = await recognizePage(page, worker);
           if (recognized) {
-            text = recognized;
+            text = normalizeExtractedText(recognized);
             ocrPages += 1;
           }
         } catch {
